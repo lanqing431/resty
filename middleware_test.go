@@ -1610,6 +1610,77 @@ func TestAutoParseDoesNotBufferSaveToFileBody(t *testing.T) {
 	assertEqual(t, `{"a":1}`, string(b))
 }
 
+// Each chunk must reach the destination before the next chunk is read, including
+// when no decoder matches the response's content type.
+func TestSaveToFileStreamsUnregisteredContentTypes(t *testing.T) {
+	for _, contentType := range []string{"application/json", "text/plain", "application/octet-stream", ""} {
+		t.Run(contentType, func(t *testing.T) {
+			outputFile := filepath.Join(t.TempDir(), "response.bin")
+			payload := `{"data":"` + strings.Repeat("x", 96) + `"}`
+			streamed := false
+			body := &saveToFileObservedReader{
+				data: []byte(payload),
+				onSecondRead: func() {
+					info, err := os.Stat(outputFile)
+					streamed = err == nil && info.Size() >= 16
+				},
+			}
+			c := dcnl().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				header := make(http.Header)
+				if contentType != "" {
+					header.Set(hdrContentTypeKey, contentType)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     header,
+					Body:       body,
+					Request:    req,
+				}, nil
+			}))
+			defer c.Close()
+
+			res, err := c.R().SetResponseSaveFileName(outputFile).Get("http://example.com/download")
+			assertNil(t, err)
+			assertTrue(t, streamed, "first chunk was not written before reading the second chunk")
+			assertEqual(t, 0, len(res.bodyBytes))
+			assertEqual(t, false, res.IsRead)
+			assertTrue(t, body.closed)
+			data, err := os.ReadFile(outputFile)
+			assertNil(t, err)
+			assertEqual(t, payload, string(data))
+		})
+	}
+}
+
+// saveToFileObservedReader observes disk progress between response-body chunks.
+type saveToFileObservedReader struct {
+	data         []byte
+	reads        int
+	closed       bool
+	onSecondRead func()
+}
+
+func (r *saveToFileObservedReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 2 {
+		r.onSecondRead()
+	}
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	if r.reads == 1 && len(p) > 16 {
+		p = p[:16]
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func (r *saveToFileObservedReader) Close() error {
+	r.closed = true
+	return nil
+}
+
 func TestCalculateMultipartContentLength(t *testing.T) {
 	c := dcnl()
 	defer c.Close()

@@ -682,8 +682,11 @@ func MiddlewareResponseAutoParse(c *Client, res *Response) (err error) {
 	decKey := inferContentTypeMapKey(rct)
 	decFunc, found := c.inferContentTypeDecoder(rct, decKey)
 	if !found {
-		// the Content-Type decoder is not found; just read all the body bytes
-		err = res.readAll()
+		// Leave file downloads to MiddlewareResponseSaveToFile, which streams the
+		// body and closes it without buffering the whole response in memory.
+		if !res.Request.IsResponseSaveToFile {
+			err = res.readAll()
+		}
 		return
 	}
 
